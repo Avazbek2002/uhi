@@ -92,6 +92,48 @@
     }
 }
 
+/* calendar floating on the map, top right, under the layer label */
+.calendar-overlay {
+    position: absolute;
+    right: 16px;
+    top: 62px;
+    z-index: 5;
+    width: 252px;
+    background: #111a1aeb;
+    border: 1px solid #374642
+}
+
+.calendar-toggle {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    border: 0;
+    background: transparent;
+    color: #f2b267;
+    padding: 9px 12px;
+    font: 600 10px 'DM Mono', monospace;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    cursor: pointer
+}
+
+.calendar-overlay .lst-calendar {
+    margin-top: 0;
+    max-width: none;
+    border: 0;
+    border-top: 1px solid #35413f;
+    background: transparent
+}
+
+@media(max-width:600px) {
+    .calendar-overlay {
+        top: 96px;   /* below the "raster not loaded" notice, which spans the top on a phone */
+        right: 10px;
+        width: 232px
+    }
+}
+
 .lst-calendar {
     margin-top: 12px;
     border: 1px solid #35413f;
