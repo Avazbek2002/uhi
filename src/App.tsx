@@ -135,6 +135,15 @@ const LST_RASTER_BOUNDS: RasterBounds = [
   [69.126, 41.166],
 ];
 const HOTSPOT_MIN_ZOOM = 10;
+// Each scene stores every hotspot found. Show only the hottest share of them (by mean surface temperature), so the map is not crowded.
+const HOTSPOT_TOP_SHARE = 0.3;
+function hottestHotspots(spots: Hotspot[], share = HOTSPOT_TOP_SHARE): Hotspot[] {
+  if (!spots.length) return spots;
+  const keep = Math.max(1, Math.ceil(spots.length * share));
+  return [...spots]
+    .sort((a, b) => (b.mean_lst ?? b.peak_lst) - (a.mean_lst ?? a.peak_lst))
+    .slice(0, keep);
+}
 const DEFAULT_LST_MEAN = 55;
 const LST_FILL_COLOR: mapboxgl.ExpressionSpecification = [
   "interpolate", ["linear"], ["to-number", ["get", "lst_mean"], DEFAULT_LST_MEAN],
@@ -810,7 +819,7 @@ function MapboxMap({
     const instance = map.current;
     if (!instance) return;
 
-    const hotspots = rasterEntry?.hotspots ?? [];
+    const hotspots = hottestHotspots(rasterEntry?.hotspots ?? []);
 
     const render = () => drawBeacons(
       instance,
