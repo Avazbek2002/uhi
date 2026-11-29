@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Feature, FeatureCollection, Geometry } from "geojson";
 import {
   Bar,
@@ -1133,6 +1133,26 @@ function MapboxMap({
   return <div ref={container} className="mapbox-map" />;
 }
 
+// ── Calendar shown on the map, top right ─────────────────────────────────
+function CalendarOverlay({ title, children }: { title: string; children: ReactNode }) {
+  // open on a wide screen, folded on a phone so it does not cover the map
+  const [open, setOpen] = useState(() => typeof window === "undefined" || window.innerWidth > 700);
+  return (
+    <div className="calendar-overlay">
+      <button
+        type="button"
+        className="calendar-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span>{title}</span>
+        <span aria-hidden="true">{open ? "−" : "+"}</span>
+      </button>
+      {open && children}
+    </div>
+  );
+}
+
 // ── Calendar Component ────────────────────────────────────────────────────
 function LstCalendar({
   maps,
@@ -1877,6 +1897,31 @@ export default function App() {
                     : "Choose an available date"}
               </span>
             </div>
+            {layerMode === "modelled" ? (
+              modelledDated && (
+                <CalendarOverlay title="Choose a date">
+                  <LstCalendar
+                    maps={modelledMaps.map((m) => ({ date: m.date as string, url: m.url }))}
+                    selectedDate={modelledId}
+                    onSelect={(date) => {
+                      setModelledId(date);
+                      setRasterStatus("missing");
+                    }}
+                  />
+                </CalendarOverlay>
+              )
+            ) : (
+              <CalendarOverlay title="Choose a date">
+                <LstCalendar
+                  maps={lstMaps}
+                  selectedDate={selectedDate}
+                  onSelect={(date) => {
+                    setSelectedDate(date);
+                    setRasterStatus("missing");
+                  }}
+                />
+              </CalendarOverlay>
+            )}
             <div className="map-controls" aria-label="Map display controls">
               <button
                 className={satellite ? "active" : ""}
@@ -1948,27 +1993,8 @@ export default function App() {
                 {selectedModelled?.model_version ? ` Model ${selectedModelled.model_version}.` : ""}
               </p>
             </div>
-            {modelledDated && (
-              <LstCalendar
-                maps={modelledMaps.map((m) => ({ date: m.date as string, url: m.url }))}
-                selectedDate={modelledId}
-                onSelect={(date) => {
-                  setModelledId(date);
-                  setRasterStatus("missing");
-                }}
-              />
-            )}
             </>
-          ) : (
-            <LstCalendar
-              maps={lstMaps}
-              selectedDate={selectedDate}
-              onSelect={(date) => {
-                setSelectedDate(date);
-                setRasterStatus("missing");
-              }}
-            />
-          )}
+          ) : null}
           <div className="map-foot">
             <span>
               {layerMode === "modelled"
