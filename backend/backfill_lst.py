@@ -26,6 +26,10 @@ load_dotenv(ROOT / ".env")
 PREFIX = os.getenv("R2_LST_PREFIX", "landsat-lst-scenes").strip("/")
 PUBLIC_DOMAIN = os.getenv("R2_PUBLIC_DOMAIN", "").rstrip("/")
 BUCKET = os.getenv("R2_BUCKET_NAME", "landsat-lst-scenes")
+# A hotspot is a connected patch where the surface is hotter than the city mean by at least HOTSPOT_UTFVI (relative, in kelvin: 0.010 is about +3 C,
+# 0.015 about +4.8 C, 0.020 about +6.4 C at a 46 C city mean) and larger than HOTSPOT_MIN_HA hectares (one 30 m Landsat pixel is 0.09 ha). Raise either to get fewer hotspots.
+HOTSPOT_UTFVI = float(os.getenv("HOTSPOT_UTFVI", "0.020"))
+HOTSPOT_MIN_HA = float(os.getenv("HOTSPOT_MIN_HA", "1.0"))
 GEE_PROJECT = os.getenv("GEE_PROJECT") or None
 BOUNDARY_PATH = ROOT / "tashkent_city.geojson"
 RENDERABLE_BOUNDARY_PATH = ROOT / "public/data/tashkent_city_renderable.geojson"
@@ -64,6 +68,17 @@ def object_exists(client, key):
         if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey"}:
             return False
         raise
+
+
+def pick_scenes(candidates, min_coverage):
+    """candidates: dicts with index, id, date, coverage. Keep scenes that cover enough of the city, one per date (the one covering most)."""
+    best = {}
+    for c in candidates:
+        if c["coverage"] is None or c["coverage"] < min_coverage:
+            continue
+        if c["date"] not in best or c["coverage"] > best[c["date"]]["coverage"]:
+            best[c["date"]] = c
+    return sorted(best.values(), key=lambda c: (c["date"], c["id"]))
 
 
 def calculate_legacy_metadata(image, city, mahallas_fc, districts_fc, mahalla_features, bounds):
@@ -115,13 +130,13 @@ def calculate_legacy_metadata(image, city, mahallas_fc, districts_fc, mahalla_fe
             }
 
     mean_k = ee.Number(lst_k.reduceRegion(reducer=ee.Reducer.mean(), geometry=city, scale=30, maxPixels=1e9).values().get(0))
-    hotspot_polys = lst_k.subtract(mean_k).divide(mean_k).rename("UTFVI").gte(0.010).reduceToVectors(
+    hotspot_polys = lst_k.subtract(mean_k).divide(mean_k).rename("UTFVI").gte(HOTSPOT_UTFVI).reduceToVectors(
         geometry=city, scale=30, geometryType="polygon", eightConnected=True,
         labelProperty="utfvi_class", crs=ee.Projection("EPSG:4326"),
     )
     filtered_hotspots = hotspot_polys.map(
         lambda feature: feature.set("area_ha", feature.geometry().area(maxError=1).divide(10000))
-    ).filter(ee.Filter.gte("area_ha", 0.27))
+    ).filter(ee.Filter.gte("area_ha", HOTSPOT_MIN_HA))
     hotspot_zonal = lst_c.reduceRegions(
         collection=filtered_hotspots,
         reducer=ee.Reducer.max().combine(ee.Reducer.mean(), sharedInputs=True),
@@ -163,8 +178,14 @@ def calculate_legacy_metadata(image, city, mahallas_fc, districts_fc, mahalla_fe
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-cloud", type=float, default=30.0)
+    parser.add_argument("--hotspot-utfvi", type=float, default=None, help=f"hotspot threshold, relative excess over the city mean (default {HOTSPOT_UTFVI}; higher = fewer hotspots)")
+    parser.add_argument("--hotspot-min-ha", type=float, default=None, help=f"smallest hotspot in hectares (default {HOTSPOT_MIN_HA})")
+    parser.add_argument("--min-coverage", type=float, default=0.5, help="skip scenes covering less than this share of the city (0 to 1)")
     parser.add_argument("--work-dir", type=Path, default=None)
     args = parser.parse_args()
+    if args.hotspot_utfvi is not None: globals()["HOTSPOT_UTFVI"] = args.hotspot_utfvi
+    if args.hotspot_min_ha is not None: globals()["HOTSPOT_MIN_HA"] = args.hotspot_min_ha
+    print(f"Hotspots: UTFVI >= {HOTSPOT_UTFVI} and at least {HOTSPOT_MIN_HA} ha")
     required = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_PUBLIC_DOMAIN")
     missing = [name for name in required if not os.getenv(name)]
     if missing:
@@ -208,50 +229,70 @@ def main():
     count = collection.size().getInfo()
     print(f"Found {count} Landsat scenes for June-August 2024-2026.")
 
+    candidates = []
+    for index in range(count):
+        image = ee.Image(images.get(index))
+        identifier = image.get("LANDSAT_PRODUCT_ID").getInfo() or image.get("system:index").getInfo()
+        acquired = ee.Date(image.get("system:time_start")).format("YYYY-MM-dd").getInfo()
+        share = image.select("ST_B10").mask().reduceRegion(ee.Reducer.mean(), city, 30, maxPixels=1e9).get("ST_B10").getInfo()
+        candidates.append({"index": index, "id": identifier, "date": acquired, "coverage": share})
+        print(f"  check {index + 1}/{count} {identifier} ({acquired}): covers {0 if share is None else share * 100:.0f}% of the city")
+    chosen = pick_scenes(candidates, args.min_coverage)
+    print(f"Keeping {len(chosen)} scenes (at least {args.min_coverage * 100:.0f}% of the city, one per date); skipping {count - len(chosen)}.")
+
     print(f"Purging all objects under s3://{BUCKET}/{PREFIX}/")
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=f"{PREFIX}/"):
         keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
         if keys:
             client.delete_objects(Bucket=BUCKET, Delete={"Objects": keys})
 
-    manifest = []
-    for index in range(count):
-        image = ee.Image(images.get(index))
-        identifier = image.get("LANDSAT_PRODUCT_ID").getInfo() or image.get("system:index").getInfo()
-        acquired = ee.Date(image.get("system:time_start")).format("YYYY-MM-dd").getInfo()
-        prefix = f"{PREFIX}/{identifier}"
-        png_key, tif_key, json_key = f"{prefix}.png", f"{prefix}.tif", f"{prefix}.json"
-        paths = {suffix: work_dir / f"{identifier}{suffix}" for suffix in (".png", ".tif", ".json")}
-        public = {"png": f"{PUBLIC_DOMAIN}/{png_key}", "geotiff": f"{PUBLIC_DOMAIN}/{tif_key}", "metadata": f"{PUBLIC_DOMAIN}/{json_key}"}
+    manifest, failed = [], []
+    for position, choice in enumerate(chosen):
+        try:
+            index, identifier, acquired = choice["index"], choice["id"], choice["date"]
+            image = ee.Image(images.get(index))
+            prefix = f"{PREFIX}/{identifier}"
+            png_key, tif_key, json_key = f"{prefix}.png", f"{prefix}.tif", f"{prefix}.json"
+            paths = {suffix: work_dir / f"{identifier}{suffix}" for suffix in (".png", ".tif", ".json")}
+            public = {"png": f"{PUBLIC_DOMAIN}/{png_key}", "geotiff": f"{PUBLIC_DOMAIN}/{tif_key}", "metadata": f"{PUBLIC_DOMAIN}/{json_key}"}
 
-        print(f"[{index + 1}/{count}] exporting {identifier} ({acquired})")
-        lst_c = image.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("LST_C").clip(city)
-        download(lst_c.getDownloadURL({"name": identifier, "scale": 30, "crs": "EPSG:32642", "region": city, "format": "GEO_TIFF"}), paths[".tif"])
-        download(lst_c.getThumbURL({"min": 25, "max": 55, "palette": PALETTE, "dimensions": 1024, "crs": "EPSG:4326", "region": city.bounds(), "format": "png"}), paths[".png"])
-        scene_metadata = calculate_legacy_metadata(
-            image, city, mahallas_fc, districts_fc, mahalla_features, bounds
-        )
-        properties = image.toDictionary().getInfo()
-        metadata = {
-            "schema_version": 1,
-            "scene_id": identifier,
-            "date": acquired,
-            "url": public["png"],
-            "assets": public,
-            "processing": {"lst_band": "ST_B10", "scale": 0.00341802, "offset_kelvin": 149.0, "output_unit": "celsius", "output_crs": "EPSG:32642", "scale_m": 30},
-            "earth_engine_properties": properties,
-            **scene_metadata,
-        }
-        paths[".json"].write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-        upload(client, paths[".tif"], tif_key, "image/tiff")
-        upload(client, paths[".png"], png_key, "image/png")
-        upload(client, paths[".json"], json_key, "application/json")
-        manifest.append({"date": acquired, "scene_id": identifier, "url": public["png"], "metadata_url": public["metadata"], **scene_metadata})
+            print(f"[{position + 1}/{len(chosen)}] exporting {identifier} ({acquired})")
+            lst_c = image.select("ST_B10").multiply(0.00341802).add(149.0).subtract(273.15).rename("LST_C").clip(city)
+            download(lst_c.getDownloadURL({"name": identifier, "scale": 30, "crs": "EPSG:32642", "region": city, "format": "GEO_TIFF"}), paths[".tif"])
+            download(lst_c.getThumbURL({"min": 25, "max": 55, "palette": PALETTE, "dimensions": 1024, "crs": "EPSG:4326", "region": city.bounds(), "format": "png"}), paths[".png"])
+            scene_metadata = calculate_legacy_metadata(
+                image, city, mahallas_fc, districts_fc, mahalla_features, bounds
+            )
+            print(f"  {len(scene_metadata['hotspots'])} hotspots")
+            properties = image.toDictionary().getInfo()
+            metadata = {
+                "schema_version": 1,
+                "scene_id": identifier,
+                "date": acquired,
+                "url": public["png"],
+                "assets": public,
+                "processing": {"lst_band": "ST_B10", "scale": 0.00341802, "offset_kelvin": 149.0, "output_unit": "celsius", "output_crs": "EPSG:32642", "scale_m": 30},
+                "earth_engine_properties": properties,
+                **scene_metadata,
+            }
+            paths[".json"].write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+            upload(client, paths[".tif"], tif_key, "image/tiff")
+            upload(client, paths[".png"], png_key, "image/png")
+            upload(client, paths[".json"], json_key, "application/json")
+            manifest.append({"date": acquired, "scene_id": identifier, "url": public["png"], "metadata_url": public["metadata"], **scene_metadata})
+        except Exception as error:   # one bad scene should not stop the backfill
+            failed.append(choice["id"])
+            print(f"  FAILED {choice['id']}: {str(error)[:200]}")
+
 
     manifest_path = work_dir / "backfill-manifest.json"
     manifest_path.write_text(json.dumps({"maps": manifest}, indent=2), encoding="utf-8")
     upload(client, manifest_path, f"{PREFIX}/backfill-manifest.json", "application/json")
-    print(f"Done. Manifest: {PUBLIC_DOMAIN}/{PREFIX}/backfill-manifest.json")
+    # The web app reads maps_manifest.json (the file the old ingest script wrote), so publish the same list under that name too.
+    upload(client, manifest_path, f"{PREFIX}/maps_manifest.json", "application/json")
+    print(f"Done. Manifest: {PUBLIC_DOMAIN}/{PREFIX}/maps_manifest.json  ({len(manifest)} scenes)")
+    if failed:
+        print(f"{len(failed)} scene(s) failed and are not in the manifest: {failed}")
 
 
 if __name__ == "__main__":

@@ -363,7 +363,7 @@ for i in range(scene_count):
 
     # Vectorise in WGS84 so geometries/centroids are in degrees from the start
     wgs84 = ee.Projection("EPSG:4326")
-    hotspot_polys = utfvi.gte(0.010).reduceToVectors(
+    hotspot_polys = utfvi.gte(float(os.getenv("HOTSPOT_UTFVI", "0.020"))).reduceToVectors(
         geometry=city_geom,
         scale=30,
         geometryType="polygon",
@@ -376,7 +376,7 @@ for i in range(scene_count):
         .map(lambda feat: feat.set(
             "area_ha", feat.geometry().area(maxError=1).divide(10000)
         ))
-        .filter(ee.Filter.gte("area_ha", 0.27))
+        .filter(ee.Filter.gte("area_ha", float(os.getenv("HOTSPOT_MIN_HA", "1.0"))))
     )
 
     # Reduce LST_C values (Celsius) over each hotspot polygon
